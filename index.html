@@ -1,0 +1,182 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>시트 검색 MVP</title>
+  <style>
+    body{font-family:system-ui,-apple-system,Segoe UI,Roboto,Noto Sans KR,sans-serif; margin:0; background:#f6f7fb;}
+    .wrap{max-width:1100px; margin:0 auto; padding:28px 18px 60px;}
+    .title{font-size:28px; font-weight:800; margin:0 0 16px;}
+    .sub{color:#666; margin:0 0 18px; line-height:1.5;}
+    .panel{background:#fff; border:1px solid #e6e8ef; border-radius:16px; padding:16px; box-shadow:0 6px 18px rgba(0,0,0,.04);}
+    .row{display:flex; gap:10px; flex-wrap:wrap; align-items:center;}
+    select,input,button{font-size:14px; padding:10px 12px; border-radius:12px; border:1px solid #d6d9e3;}
+    input{flex:1; min-width:260px;}
+    button{background:#111827; color:#fff; border:none; cursor:pointer; padding:10px 16px;}
+    button:disabled{opacity:.5; cursor:not-allowed;}
+    .meta{margin-top:10px; color:#6b7280; font-size:13px;}
+    .grid{margin-top:16px; display:grid; gap:12px;}
+    .card{background:#fff; border:1px solid #e6e8ef; border-radius:16px; padding:14px 14px 12px; box-shadow:0 4px 14px rgba(0,0,0,.03);}
+    .head{display:flex; gap:10px; flex-wrap:wrap; align-items:center;}
+    .pill{font-size:12px; padding:4px 10px; border-radius:999px; background:#f3f4f6; color:#111827;}
+    .rank{font-weight:800;}
+    .muted{color:#6b7280; font-size:13px;}
+    .kv{display:flex; gap:6px; flex-wrap:wrap; align-items:center;}
+    .kv b{color:#111827;}
+    .hr{height:1px; background:#eef0f6; margin:12px 0;}
+    .label{font-size:13px; font-weight:800; margin-bottom:6px;}
+    .txt{white-space:pre-wrap; line-height:1.55; color:#111827;}
+    .empty{padding:14px; color:#6b7280; text-align:center;}
+    .hint{margin-top:10px; color:#6b7280; font-size:13px; line-height:1.5;}
+    .footer{margin-top:16px; color:#9ca3af; font-size:12px;}
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <h1 class="title">시트 검색 MVP (GitHub Pages)</h1>
+    <p class="sub">
+      서버/문의/회신 내용을 대상으로 간단 유사검색(토큰 겹침 기반)을 수행합니다. <br/>
+      *프로토타입: 의미 기반(LLM/임베딩) 검색은 다음 단계에서 붙일 수 있습니다.
+    </p>
+
+    <div class="panel">
+      <div class="row">
+        <select id="server"></select>
+        <input id="q" placeholder="예: 오색복조리 / 복조리 파괴 / 접속 오류 등" />
+        <select id="topk">
+          <option value="5">Top 5</option>
+          <option value="10">Top 10</option>
+          <option value="20">Top 20</option>
+        </select>
+        <button id="btn">검색</button>
+      </div>
+      <div class="meta" id="meta">데이터 로딩 중…</div>
+      <div class="hint">
+        검색 팁: 정확한 단어가 기억 안 나면, 핵심 단어를 2~3개로 쪼개서 입력해 보세요. (예: “복조리 파괴”, “환선물함 지급”)
+      </div>
+    </div>
+
+    <div class="grid" id="out"></div>
+    <div class="footer">© sheet-search-mvp prototype</div>
+  </div>
+
+<script>
+  const $ = (id) => document.getElementById(id);
+
+  function tokenize(text){
+    text = (text ?? "").toString().toLowerCase();
+    // 한글/영문/숫자만 단어로 추출
+    return text.match(/[0-9a-z가-힣]+/g) ?? [];
+  }
+
+  function esc(s){
+    return (s ?? "").toString()
+      .replaceAll("&","&amp;").replaceAll("<","&lt;").replaceAll(">","&gt;");
+  }
+
+  let ROWS = [];
+  let SERVERS = [];
+
+  function buildServers(){
+    const set = new Set(ROWS.map(r => r["서버"]).filter(Boolean));
+    SERVERS = ["ALL", ...Array.from(set).sort((a,b)=>a.localeCompare(b,'ko'))];
+    $("server").innerHTML = SERVERS.map(s => `<option value="${esc(s)}">${esc(s)}</option>`).join("");
+  }
+
+  function scoreRow(row, qTokens){
+    const doc = `${row["문의 내용"] ?? ""} ${row["회신 내용"] ?? ""} ${row["캐릭터명"] ?? ""} ${row["아이디"] ?? ""}`;
+    const docTokens = tokenize(doc);
+    if(docTokens.length === 0) return 0;
+
+    // 겹치는 토큰 개수 / 질의 토큰 개수
+    let overlap = 0;
+    const docSet = new Set(docTokens);
+    for(const t of qTokens){
+      if(docSet.has(t)) overlap++;
+    }
+    return overlap / Math.max(qTokens.length, 1);
+  }
+
+  function search(){
+    const q = $("q").value.trim();
+    const server = $("server").value;
+    const topk = parseInt($("topk").value, 10);
+
+    const out = $("out");
+    out.innerHTML = "";
+
+    const qTokens = Array.from(new Set(tokenize(q)));
+    if(qTokens.length === 0){
+      out.innerHTML = `<div class="empty">검색어를 입력해 주세요.</div>`;
+      return;
+    }
+
+    const pool = (server === "ALL") ? ROWS : ROWS.filter(r => r["서버"] === server);
+
+    const scored = [];
+    for(const row of pool){
+      const s = scoreRow(row, qTokens);
+      if(s > 0){
+        scored.push({ row, score: s });
+      }
+    }
+    scored.sort((a,b)=>b.score - a.score);
+
+    const sliced = scored.slice(0, topk);
+
+    if(sliced.length === 0){
+      out.innerHTML = `<div class="empty">결과가 없습니다.</div>`;
+      return;
+    }
+
+    out.innerHTML = sliced.map((it, idx) => {
+      const r = it.row;
+      return `
+      <div class="card">
+        <div class="head">
+          <div class="rank">#${idx+1}</div>
+          <div class="pill">${esc(r["서버"] ?? "")}</div>
+          <div class="muted">유사도: <b>${it.score.toFixed(3)}</b></div>
+          <div class="muted">${esc(r["접수일"] ?? "")}</div>
+          <div class="kv muted">캐릭터: <b>${esc(r["캐릭터명"] ?? "")}</b></div>
+          <div class="kv muted">아이디: <b>${esc(r["아이디"] ?? "")}</b></div>
+        </div>
+        <div class="hr"></div>
+        <div>
+          <div class="label">문의 내용</div>
+          <div class="txt">${esc(r["문의 내용"] ?? "").slice(0, 900)}</div>
+        </div>
+        <div class="hr"></div>
+        <div>
+          <div class="label">회신 내용</div>
+          <div class="txt">${esc(r["회신 내용"] ?? "").slice(0, 900)}</div>
+        </div>
+      </div>`;
+    }).join("");
+
+    $("meta").textContent = `로우 ${ROWS.length}개 중 ${server==="ALL" ? "전체" : server}에서 ${scored.length}건 매칭 / 상위 ${sliced.length}건 표시`;
+  }
+
+  async function load(){
+    try{
+      const res = await fetch("./data.json", { cache: "no-store" });
+      if(!res.ok){
+        $("meta").textContent = `data.json 로드 실패: HTTP ${res.status}`;
+        return;
+      }
+      ROWS = await res.json();
+      buildServers();
+      $("meta").textContent = `데이터 로드 완료: ${ROWS.length} 로우 / 서버 ${SERVERS.length-1}개`;
+    }catch(e){
+      $("meta").textContent = `에러: ${e}`;
+    }
+  }
+
+  $("btn").addEventListener("click", search);
+  $("q").addEventListener("keydown", (e)=>{ if(e.key==="Enter"){ e.preventDefault(); search(); } });
+
+  load();
+</script>
+</body>
+</html>
